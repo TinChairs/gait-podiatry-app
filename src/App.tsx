@@ -147,6 +147,9 @@ export default function App() {
   const [recordings, setRecordings] = useState<SavedRecording[]>([]);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [renameText, setRenameText] = useState("");
+  const [librarySearch, setLibrarySearch] = useState("");
+  const [dateFrom, setDateFrom] = useState("");
+  const [dateTo, setDateTo] = useState("");
 
   const [availableDevices, setAvailableDevices] = useState<MediaDeviceInfo[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>("");
@@ -205,6 +208,8 @@ export default function App() {
   const containerBRef = useRef<HTMLDivElement | null>(null);
 
   const isSeekingRef = useRef(false);
+  const pendingSeekRef = useRef<number | null>(null);
+  const lastSavedStillPathRef = useRef<string | null>(null);
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
@@ -274,7 +279,7 @@ export default function App() {
         setSelectedDeviceId(videoInputs[0].deviceId);
       }
     });
-  }, [selectedDeviceId]);
+  }, [selectedDeviceId, preferredFrameRate]);
 
   const startCamera = useCallback(async () => {
     setCameraErrorMsg(null);
@@ -283,10 +288,17 @@ export default function App() {
         (videoLiveRef.current.srcObject as MediaStream).getTracks().forEach((t) => t.stop());
       }
 
+      const targetFps = parseInt(preferredFrameRate, 10) || 60;
+      const videoConstraints: MediaTrackConstraints = {
+        width: { ideal: 1920, min: 1280 },
+        height: { ideal: 1080, min: 720 },
+        frameRate: { ideal: targetFps, max: 120 },
+      };
+      if (selectedDeviceId) {
+        videoConstraints.deviceId = { exact: selectedDeviceId };
+      }
       const constraints: MediaStreamConstraints = {
-        video: selectedDeviceId 
-          ? { deviceId: { exact: selectedDeviceId }, width: { ideal: 1920 }, height: { ideal: 1080 } }
-          : { width: { ideal: 1920 }, height: { ideal: 1080 } },
+        video: videoConstraints,
         audio: false,
       };
 
@@ -317,7 +329,12 @@ export default function App() {
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement) return;
+      if (
+        e.target instanceof HTMLTextAreaElement ||
+        (e.target instanceof HTMLInputElement && e.target.type !== "range")
+      ) {
+        return;
+      }
 
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
         e.preventDefault();
@@ -333,10 +350,10 @@ export default function App() {
         }
       } else if (e.code === "ArrowLeft") {
         e.preventDefault();
-        stepFrames(-1);
+        stepFrames(e.shiftKey ? -10 : -1);
       } else if (e.code === "ArrowRight") {
         e.preventDefault();
-        stepFrames(1);
+        stepFrames(e.shiftKey ? 10 : 1);
       }
     };
     window.addEventListener("keydown", handleKeyDown);
@@ -353,7 +370,11 @@ export default function App() {
         MediaRecorder.isTypeSupported(m)
       ) || "";
 
-      const recorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+      const recorderOptions: MediaRecorderOptions = {
+        videoBitsPerSecond: 14_000_000,
+      };
+      if (mime) recorderOptions.mimeType = mime;
+      const recorder = new MediaRecorder(stream, recorderOptions);
 
       recorder.ondataavailable = (e) => {
         if (e.data.size > 0) recordedChunksRef.current.push(e.data);
@@ -486,29 +507,32 @@ export default function App() {
 
   const handleScrubberChange = (val: number) => {
     setCurrentTime(val);
-    if (!isSeekingRef.current && videoARef.current) {
-      isSeekingRef.current = true;
-      requestAnimationFrame(() => {
-        const vA = videoARef.current;
-        if (vA) {
-          if (typeof (vA as any).fastSeek === "function") {
-            (vA as any).fastSeek(val);
-          } else {
-            vA.currentTime = val;
+    pendingSeekRef.current = val;
+
+    if (isSeekingRef.current) return;
+    isSeekingRef.current = true;
+
+    const flushSeek = () => {
+      const target = pendingSeekRef.current;
+      const vA = videoARef.current;
+      if (target !== null && vA) {
+        if (!vA.seeking) {
+          pendingSeekRef.current = null;
+          vA.currentTime = target;
+          const vB = videoBRef.current;
+          if (dualMode && vB && !vB.seeking) {
+            vB.currentTime = Math.max(0, target + syncOffset);
           }
         }
-        const vB = videoBRef.current;
-        if (dualMode && vB) {
-          const targetB = Math.max(0, val + syncOffset);
-          if (typeof (vB as any).fastSeek === "function") {
-            (vB as any).fastSeek(targetB);
-          } else {
-            vB.currentTime = targetB;
-          }
-        }
+      }
+      if (pendingSeekRef.current !== null) {
+        requestAnimationFrame(flushSeek);
+      } else {
         isSeekingRef.current = false;
-      });
-    }
+      }
+    };
+
+    requestAnimationFrame(flushSeek);
   };
 
   const togglePlayback = () => {
@@ -578,12 +602,14 @@ export default function App() {
     const filename = `${activeClipName}_Still_${currentTime.toFixed(2)}s.png`;
 
     try {
-      await invoke("save_file_to_disk", {
+      const savedPath = await invoke<string>("save_file_to_disk", {
         base64Data: b64,
         targetDir: stillsStoragePath,
         filename: filename,
       });
-      showToast(`Still saved directly to ${stillsStoragePath}\\${filename}`);
+      lastSavedStillPathRef.current = savedPath;
+      showToast(`Still saved directly to ${savedPath}`);
+      return savedPath;
     } catch (err) {
       console.error(err);
       const a = document.createElement("a");
@@ -591,6 +617,7 @@ export default function App() {
       a.download = filename;
       a.click();
       showToast(`Still downloaded to Downloads`);
+      return null;
     }
   };
 
@@ -850,7 +877,7 @@ export default function App() {
 
     const bodyContent = `PEAK PODIATRY CLINICAL GAIT REPORT\n` +
       `---------------------------------\n` +
-      `Trial: ${activeClipName}\n` +
+      `Title: ${activeClipName}\n` +
       `Date: ${new Date().toLocaleDateString("en-GB")}\n` +
       `Duration: ${duration.toFixed(2)}s\n\n` +
       `MEASUREMENTS:\n` +
@@ -861,20 +888,63 @@ export default function App() {
       `Recorded via Peak Podiatry +One Gait Lab.`;
 
     await navigator.clipboard.writeText(bodyContent);
-    await exportSnapshot();
+    const savedStillPath = await exportSnapshot();
 
-    const subject = encodeURIComponent(`Peak Podiatry Gait Report - ${activeClipName}`);
-    const mailtoUri = `mailto:?subject=${subject}&body=${encodeURIComponent(bodyContent)}`;
-    const anchor = document.createElement("a");
-    anchor.href = mailtoUri;
-    anchor.click();
+    const activeRec = recordings.find((r) => r.url === activeClipA);
+    const attachments: string[] = [];
+    if (savedStillPath) attachments.push(savedStillPath);
+    if (activeRec?.diskPath && activeRec.diskPath !== "Imported") {
+      attachments.push(activeRec.diskPath);
+    }
 
+    const rawSubject = `Peak Podiatry Gait Report - ${activeClipName}`;
     try {
-      await invoke("open_in_explorer", { folderPath: stillsStoragePath });
-    } catch {}
-
-    showToast("Report copied to clipboard. Stills folder opened in Explorer.");
+      await invoke("draft_outlook_email", {
+        subject: rawSubject,
+        body: bodyContent,
+        attachmentPaths: attachments,
+      });
+      showToast("Outlook draft opened with annotated still & trial attached.");
+    } catch {
+      const subject = encodeURIComponent(rawSubject);
+      const mailtoUri = `mailto:?subject=${subject}&body=${encodeURIComponent(bodyContent)}`;
+      const anchor = document.createElement("a");
+      anchor.href = mailtoUri;
+      anchor.click();
+      try {
+        await invoke("open_in_explorer", { folderPath: stillsStoragePath });
+      } catch {}
+      showToast("Report copied to clipboard. Stills folder opened.");
+    }
   };
+
+  const applyDatePreset = (daysBack: number) => {
+    const end = new Date();
+    const start = new Date();
+    start.setDate(end.getDate() - daysBack);
+    const fmt = (d: Date) =>
+      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    setDateFrom(fmt(start));
+    setDateTo(fmt(end));
+  };
+
+  const filteredRecordings = recordings
+    .filter((rec) => {
+      const q = librarySearch.trim().toLowerCase();
+      if (q && !rec.name.toLowerCase().includes(q)) return false;
+
+      const recTime = new Date(rec.timestamp).getTime();
+      if (dateFrom) {
+        const startMs = new Date(`${dateFrom}T00:00:00`).getTime();
+        if (recTime < startMs) return false;
+      }
+      if (dateTo) {
+        const endMs = new Date(`${dateTo}T23:59:59.999`).getTime();
+        if (recTime > endMs) return false;
+      }
+      return true;
+    })
+    .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
 
   return (
     <div className="flex flex-col h-screen w-screen bg-[#121212] text-gray-100 font-sans select-none overflow-hidden">
@@ -968,24 +1038,98 @@ export default function App() {
             drawerOpen ? "translate-x-0" : "-translate-x-full"
           }`}
         >
-          <div className="flex items-center justify-between p-4 border-b border-[#282828]">
-            <h2 className="text-xs font-bold uppercase tracking-wider text-gray-400">Captured Trials</h2>
-            <div className="flex items-center gap-2">
-              <button 
-                onClick={() => handleOpenFolder(videoStoragePath)} 
-                title="Open Saved Videos in File Explorer"
-                className="text-gray-400 hover:text-[#009456] p-1 cursor-pointer"
+          <div className="flex flex-col gap-2.5 p-4 border-b border-[#282828]">
+            <div className="flex items-center justify-between">
+              <h2 className="text-xs font-bold uppercase tracking-wider text-gray-400">
+                Saved Videos ({filteredRecordings.length}/{recordings.length})
+              </h2>
+              <div className="flex items-center gap-2">
+                <button 
+                  onClick={() => handleOpenFolder(videoStoragePath)} 
+                  title="Open Saved Videos in File Explorer"
+                  className="text-gray-400 hover:text-[#009456] p-1 cursor-pointer"
+                >
+                  <FolderOpen className="w-4 h-4" />
+                </button>
+                <button onClick={() => setDrawerOpen(false)} className="text-gray-400 hover:text-white text-xs cursor-pointer">✕</button>
+              </div>
+            </div>
+
+            <input
+              type="text"
+              value={librarySearch}
+              onChange={(e) => setLibrarySearch(e.target.value)}
+              placeholder="Search patient or trial name..."
+              className="w-full bg-[#121212] border border-[#333333] focus:border-[#009456] rounded px-2.5 py-1.5 text-xs text-white outline-none"
+            />
+
+            <div className="grid grid-cols-2 gap-1.5">
+              <div>
+                <label className="block text-[9px] uppercase tracking-wider text-gray-500 mb-0.5">From</label>
+                <input
+                  type="date"
+                  value={dateFrom}
+                  onChange={(e) => setDateFrom(e.target.value)}
+                  className="w-full bg-[#121212] border border-[#333333] focus:border-[#009456] rounded px-2 py-1 text-[11px] text-gray-200 outline-none cursor-pointer"
+                />
+              </div>
+              <div>
+                <label className="block text-[9px] uppercase tracking-wider text-gray-500 mb-0.5">To</label>
+                <input
+                  type="date"
+                  value={dateTo}
+                  onChange={(e) => setDateTo(e.target.value)}
+                  className="w-full bg-[#121212] border border-[#333333] focus:border-[#009456] rounded px-2 py-1 text-[11px] text-gray-200 outline-none cursor-pointer"
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => applyDatePreset(0)}
+                className="px-2 py-1 rounded bg-[#222222] hover:bg-[#2c2c2c] text-[10px] font-bold text-gray-300 border border-[#333333] cursor-pointer"
               >
-                <FolderOpen className="w-4 h-4" />
+                Today
               </button>
-              <button onClick={() => setDrawerOpen(false)} className="text-gray-400 hover:text-white text-xs cursor-pointer">✕</button>
+              <button
+                type="button"
+                onClick={() => applyDatePreset(7)}
+                className="px-2 py-1 rounded bg-[#222222] hover:bg-[#2c2c2c] text-[10px] font-bold text-gray-300 border border-[#333333] cursor-pointer"
+              >
+                7d
+              </button>
+              <button
+                type="button"
+                onClick={() => applyDatePreset(30)}
+                className="px-2 py-1 rounded bg-[#222222] hover:bg-[#2c2c2c] text-[10px] font-bold text-gray-300 border border-[#333333] cursor-pointer"
+              >
+                30d
+              </button>
+              {(librarySearch || dateFrom || dateTo) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLibrarySearch("");
+                    setDateFrom("");
+                    setDateTo("");
+                  }}
+                  className="ml-auto px-2 py-1 rounded bg-[#222222] hover:text-red-400 text-[10px] text-gray-400 border border-[#333333] cursor-pointer"
+                >
+                  Clear
+                </button>
+              )}
             </div>
           </div>
           <div className="flex-1 overflow-y-auto p-3 space-y-2.5">
-            {recordings.length === 0 ? (
-              <p className="text-xs text-gray-600 text-center py-8">No recordings captured or imported yet.</p>
+            {filteredRecordings.length === 0 ? (
+              <p className="text-xs text-gray-600 text-center py-8">
+                {recordings.length === 0
+                  ? "No recordings captured or imported yet."
+                  : "No trials match your search or date range."}
+              </p>
             ) : (
-              recordings.map((rec) => (
+              filteredRecordings.map((rec) => (
                 <div 
                   key={rec.id} 
                   className="p-3 bg-[#202020] hover:bg-[#242424] rounded border border-gray-800 flex flex-col gap-2 transition"
@@ -1040,7 +1184,9 @@ export default function App() {
                   </div>
 
                   <div className="flex items-center justify-between pt-1 border-t border-gray-800/60">
-                    <span className="text-[10px] text-gray-500 font-mono">{rec.timestamp.toLocaleTimeString("en-GB")}</span>
+                    <span className="text-[10px] text-gray-500 font-mono">
+                      {new Date(rec.timestamp).toLocaleDateString("en-GB")} • {new Date(rec.timestamp).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })}
+                    </span>
                     
                     <div className="flex items-center gap-1.5">
                       <button
@@ -1426,7 +1572,7 @@ export default function App() {
 
                 {/* Trial Title Input */}
                 <div className="flex items-center gap-2 bg-[#202020] px-3 py-1 rounded border border-[#2e2e2e] ml-1">
-                  <span className="text-[10px] text-gray-500 uppercase font-mono">TRIAL:</span>
+                  <span className="text-[10px] text-gray-500 uppercase font-mono">TITLE:</span>
                   {isRenamingActive ? (
                     <div className="flex items-center gap-1">
                       <input

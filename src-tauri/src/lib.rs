@@ -44,13 +44,58 @@ fn open_in_explorer(folder_path: String) -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+fn draft_outlook_email(subject: String, body: String, attachment_paths: Vec<String>) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+        let safe_subject = subject.replace('"', "`\"");
+        let safe_body = body.replace('"', "`\"").replace('\n', "`r`n");
+
+        let mut attach_cmds = String::new();
+        for path in attachment_paths {
+            let p = std::path::Path::new(&path);
+            if p.exists() {
+                if let Ok(meta) = std::fs::metadata(p) {
+                    // Attach files under 22 MB (Outlook safe limit)
+                    if meta.len() < 22 * 1024 * 1024 {
+                        let safe_path = path.replace('"', "`\"");
+                        attach_cmds.push_str(&format!("$mail.Attachments.Add(\"{}\") | Out-Null; ", safe_path));
+                    }
+                }
+            }
+        }
+
+        let ps_script = format!(
+            "$ol = New-Object -ComObject Outlook.Application;              $mail = $ol.CreateItem(0);              $mail.Subject = \"{}\";              $mail.Body = \"{}\";              {}              $mail.Display();",
+            safe_subject, safe_body, attach_cmds
+        );
+
+        Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("Failed to launch Outlook draft: {}", e))?;
+
+        return Ok(());
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (subject, body, attachment_paths);
+        Err("Outlook COM automation is Windows-only.".into())
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
-        .invoke_handler(tauri::generate_handler![save_file_to_disk, open_in_explorer])
+        .invoke_handler(tauri::generate_handler![save_file_to_disk, open_in_explorer, draft_outlook_email])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
