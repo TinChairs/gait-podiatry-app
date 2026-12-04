@@ -45,7 +45,7 @@ fn open_in_explorer(folder_path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn draft_outlook_email(subject: String, body: String, attachment_paths: Vec<String>) -> Result<(), String> {
+fn draft_outlook_email(subject: String, body: String, attachment_paths: Vec<String>) -> Result<Vec<String>, String> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -55,6 +55,8 @@ fn draft_outlook_email(subject: String, body: String, attachment_paths: Vec<Stri
         let safe_body = body.replace('"', "`\"").replace('\n', "`r`n");
 
         let mut attach_cmds = String::new();
+        let mut skipped_files: Vec<String> = Vec::new();
+
         for path in attachment_paths {
             let p = std::path::Path::new(&path);
             if p.exists() {
@@ -63,6 +65,10 @@ fn draft_outlook_email(subject: String, body: String, attachment_paths: Vec<Stri
                     if meta.len() < 22 * 1024 * 1024 {
                         let safe_path = path.replace('"', "`\"");
                         attach_cmds.push_str(&format!("$mail.Attachments.Add(\"{}\") | Out-Null; ", safe_path));
+                    } else {
+                        let mb = meta.len() as f64 / (1024.0 * 1024.0);
+                        let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or(&path);
+                        skipped_files.push(format!("{} ({:.1} MB)", fname, mb));
                     }
                 }
             }
@@ -79,7 +85,7 @@ fn draft_outlook_email(subject: String, body: String, attachment_paths: Vec<Stri
             .spawn()
             .map_err(|e| format!("Failed to launch Outlook draft: {}", e))?;
 
-        return Ok(());
+        return Ok(skipped_files);
     }
 
     #[cfg(not(target_os = "windows"))]

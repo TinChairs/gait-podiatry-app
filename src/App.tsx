@@ -29,7 +29,8 @@ import {
   Download,
   ExternalLink,
   Grid,
-  Activity
+  Activity,
+  Scissors
 } from "lucide-react";
 import {
   analyseGaitVideo,
@@ -179,6 +180,11 @@ export default function App() {
   const [isAnalysingGait, setIsAnalysingGait] = useState(false);
   const [gaitProgress, setGaitProgress] = useState(0);
   const [selectedGaitEventId, setSelectedGaitEventId] = useState<string | null>(null);
+  const [trimModeOpen, setTrimModeOpen] = useState(false);
+  const [trimIn, setTrimIn] = useState<number | null>(null);
+  const [trimOut, setTrimOut] = useState<number | null>(null);
+  const [isTrimming, setIsTrimming] = useState(false);
+  const [trimProgress, setTrimProgress] = useState(0);
   const gaitAbortRef = useRef<AbortController | null>(null);
 
   // Background Auto-Update on Application Startup
@@ -223,6 +229,7 @@ export default function App() {
   const isSeekingRef = useRef(false);
   const pendingSeekRef = useRef<number | null>(null);
   const lastSavedStillPathRef = useRef<string | null>(null);
+  const sessionStillsRef = useRef<Record<string, string[]>>({});
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
@@ -375,7 +382,7 @@ export default function App() {
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [primaryMode, isRecording, isPlaying, currentTime, handleUndo]);
+  }, [primaryMode, isRecording, isPlaying, currentTime, playbackRate, dualMode, syncOffset, activeClipA, handleUndo]);
 
   const toggleRecording = () => {
     if (!isRecording) {
@@ -625,6 +632,12 @@ export default function App() {
         filename: filename,
       });
       lastSavedStillPathRef.current = savedPath;
+      if (activeClipA) {
+        const prevList = sessionStillsRef.current[activeClipA] || [];
+        if (!prevList.includes(savedPath)) {
+          sessionStillsRef.current[activeClipA] = [...prevList, savedPath];
+        }
+      }
       showToast(`Still saved directly to ${savedPath}`);
       return savedPath;
     } catch (err) {
@@ -909,19 +922,32 @@ export default function App() {
 
     const activeRec = recordings.find((r) => r.url === activeClipA);
     const attachments: string[] = [];
-    if (savedStillPath) attachments.push(savedStillPath);
+    const sessionStills = activeClipA ? sessionStillsRef.current[activeClipA] || [] : [];
+    for (const sPath of sessionStills) {
+      if (!attachments.includes(sPath)) attachments.push(sPath);
+    }
+    if (savedStillPath && !attachments.includes(savedStillPath)) {
+      attachments.push(savedStillPath);
+    }
     if (activeRec?.diskPath && activeRec.diskPath !== "Imported") {
       attachments.push(activeRec.diskPath);
     }
 
     const rawSubject = `Peak Podiatry Gait Report - ${activeClipName}`;
     try {
-      await invoke("draft_outlook_email", {
+      const skipped = await invoke<string[]>("draft_outlook_email", {
         subject: rawSubject,
         body: bodyContent,
         attachmentPaths: attachments,
       });
-      showToast("Outlook draft opened with annotated still & trial attached.");
+      if (skipped && skipped.length > 0) {
+        try {
+          await invoke("open_in_explorer", { folderPath: videoStoragePath });
+        } catch {}
+        showToast(`Outlook draft opened, but ${skipped.join(", ")} exceeded 22 MB. Trim the clip to attach it — video folder opened.`);
+      } else {
+        showToast(`Outlook draft opened with ${Math.max(1, sessionStills.length)} still(s) & trial attached.`);
+      }
     } catch {
       const subject = encodeURIComponent(rawSubject);
       const mailtoUri = `mailto:?subject=${subject}&body=${encodeURIComponent(bodyContent)}`;
@@ -1029,6 +1055,207 @@ export default function App() {
     setSelectedGaitEventId(null);
   };
 
+  const handleAutoSyncIC = async () => {
+    if (!dualMode || !activeClipA || !activeClipB) return;
+    if (isAnalysingGait) return;
+
+    setIsAnalysingGait(true);
+    setGaitProgress(0);
+    try {
+      let resA = gaitResultsByUrl[activeClipA];
+      if (!resA || !resA.events.some((e) => e.type === "IC")) {
+        resA = await analyseGaitVideo(activeClipA, (pct) => setGaitProgress(Math.round(pct / 2)), undefined, currentTime);
+        setGaitResultsByUrl((prev) => ({ ...prev, [activeClipA]: resA }));
+      }
+      let resB = gaitResultsByUrl[activeClipB];
+      if (!resB || !resB.events.some((e) => e.type === "IC")) {
+        const bAnchor = videoBRef.current?.currentTime ?? currentTime;
+        resB = await analyseGaitVideo(activeClipB, (pct) => setGaitProgress(50 + Math.round(pct / 2)), undefined, bAnchor);
+        setGaitResultsByUrl((prev) => ({ ...prev, [activeClipB]: resB }));
+      }
+
+      const icsA = resA.events.filter((e) => e.type === "IC");
+      const icsB = resB.events.filter((e) => e.type === "IC");
+      if (!icsA.length || !icsB.length) {
+        showToast("No Initial Contact markers found on one or both clips. Add manually with 'I' or re-scan.");
+        return;
+      }
+
+      // Match first same-foot IC (L-to-L or R-to-R), falling back to first IC on each
+      let matchA = icsA[0];
+      let matchB = icsB.find((e) => e.side === matchA.side) || icsB[0];
+      if (matchB.side !== matchA.side) {
+        const altA = icsA.find((e) => e.side === matchB.side);
+        if (altA) matchA = altA;
+      }
+
+      const newOffset = Number((matchB.time - matchA.time).toFixed(3));
+      setSyncOffset(newOffset);
+      if (videoARef.current) {
+        videoARef.current.pause();
+        videoARef.current.currentTime = matchA.time;
+      }
+      if (videoBRef.current) {
+        videoBRef.current.pause();
+        videoBRef.current.currentTime = Math.max(0, matchB.time);
+      }
+      setIsPlaying(false);
+      setCurrentTime(matchA.time);
+      showToast(`Synced to ${matchA.side} Initial Contact (offset ${newOffset >= 0 ? "+" : ""}${newOffset.toFixed(2)}s).`);
+    } catch (err) {
+      console.error("Auto-sync IC failed:", err);
+      showToast("Auto-sync could not complete on these clips.");
+    } finally {
+      setIsAnalysingGait(false);
+      setGaitProgress(0);
+    }
+  };
+
+  const handleSaveTrim = async () => {
+    if (!activeClipA || isTrimming) return;
+    const start = trimIn ?? 0;
+    const end = trimOut ?? duration;
+    const trimDuration = end - start;
+    if (!isFinite(trimDuration) || trimDuration < 0.25) {
+      showToast("Set a valid In and Out range (at least 0.25s) before trimming.");
+      return;
+    }
+
+    setIsTrimming(true);
+    setTrimProgress(0);
+    if (videoARef.current) {
+      videoARef.current.pause();
+      setIsPlaying(false);
+    }
+
+    try {
+      const hiddenVideo = document.createElement("video");
+      hiddenVideo.src = activeClipA;
+      hiddenVideo.muted = true;
+      hiddenVideo.playsInline = true;
+      hiddenVideo.preload = "auto";
+
+      await new Promise<void>((resolve, reject) => {
+        hiddenVideo.onloadedmetadata = () => resolve();
+        hiddenVideo.onerror = () => reject(new Error("Could not load video for trimming."));
+      });
+
+      const canvas = document.createElement("canvas");
+      canvas.width = hiddenVideo.videoWidth || 1280;
+      canvas.height = hiddenVideo.videoHeight || 720;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) throw new Error("Canvas context unavailable.");
+
+      // Cap bitrate so trimmed clip stays safely under Outlook's 22 MB limit (target max 20 MB)
+      const targetBitsPerSec = Math.max(
+        1_500_000,
+        Math.min(14_000_000, Math.floor((20 * 1024 * 1024 * 8) / trimDuration))
+      );
+
+      const mimeOptions = [
+        "video/mp4;codecs=avc1",
+        "video/mp4",
+        "video/webm;codecs=vp9",
+        "video/webm",
+      ];
+      const mime = mimeOptions.find((m) => MediaRecorder.isTypeSupported(m)) || "";
+      const stream = canvas.captureStream(60);
+      const recorder = new MediaRecorder(stream, {
+        ...(mime ? { mimeType: mime } : {}),
+        videoBitsPerSecond: targetBitsPerSec,
+      });
+
+      const chunks: Blob[] = [];
+      recorder.ondataavailable = (e) => {
+        if (e.data && e.data.size > 0) chunks.push(e.data);
+      };
+
+      const donePromise = new Promise<Blob>((resolve) => {
+        recorder.onstop = () => {
+          resolve(new Blob(chunks, { type: mime || "video/mp4" }));
+        };
+      });
+
+      if (Math.abs(hiddenVideo.currentTime - start) >= 0.01) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 400);
+          hiddenVideo.addEventListener(
+            "seeked",
+            () => {
+              clearTimeout(timer);
+              resolve();
+            },
+            { once: true }
+          );
+          hiddenVideo.currentTime = start;
+        });
+      }
+
+      recorder.start(100);
+      await hiddenVideo.play();
+
+      const pump = () => {
+        if (hiddenVideo.paused || hiddenVideo.ended || hiddenVideo.currentTime >= end) {
+          hiddenVideo.pause();
+          if (recorder.state !== "inactive") recorder.stop();
+          return;
+        }
+        ctx.drawImage(hiddenVideo, 0, 0, canvas.width, canvas.height);
+        const pct = Math.min(99, Math.max(0, Math.round(((hiddenVideo.currentTime - start) / trimDuration) * 100)));
+        setTrimProgress(pct);
+        requestAnimationFrame(pump);
+      };
+      requestAnimationFrame(pump);
+
+      const blob = await donePromise;
+      const ext = mime.includes("mp4") ? "mp4" : "webm";
+      const url = URL.createObjectURL(blob);
+      const now = new Date();
+      const baseName = (activeClipName || "Trial").replace(/_Trim$/, "");
+      const trimTitle = `${baseName}_Trim`;
+      const filename = `${trimTitle}_${now.toTimeString().split(" ")[0].replace(/:/g, "-")}.${ext}`;
+      const newId = Date.now().toString();
+
+      try {
+        const b64 = await blobToBase64(blob);
+        await invoke("save_file_to_disk", {
+          base64Data: b64,
+          targetDir: videoStoragePath,
+          filename,
+        });
+      } catch (err) {
+        console.error("Trim save to disk failed:", err);
+      }
+
+      const fullDiskPath = `${videoStoragePath}\${filename}`;
+      await persistRecording(newId, trimTitle, blob, fullDiskPath, now);
+
+      const newRec: SavedRecording = {
+        id: newId,
+        name: trimTitle,
+        url,
+        blob,
+        diskPath: fullDiskPath,
+        timestamp: now,
+      };
+
+      setRecordings((prev) => [newRec, ...prev]);
+      setActiveClipA(url);
+      setActiveClipName(trimTitle);
+      setTrimIn(null);
+      setTrimOut(null);
+      setTrimModeOpen(false);
+      const mb = (blob.size / (1024 * 1024)).toFixed(1);
+      showToast(`Trimmed clip saved (${mb} MB) and loaded into Screen A.`);
+    } catch (err) {
+      console.error("Trim failed:", err);
+      showToast("Could not trim this clip.");
+    } finally {
+      setIsTrimming(false);
+      setTrimProgress(0);
+    }
+  };
+
   const applyDatePreset = (daysBack: number) => {
     const end = new Date();
     const start = new Date();
@@ -1081,6 +1308,12 @@ export default function App() {
             alt="+One" 
             className="h-7 w-auto object-contain drop-shadow-sm" 
           />
+          <button
+            onClick={() => setDrawerOpen(!drawerOpen)}
+            className="ml-2 flex items-center gap-2 px-3 py-1.5 rounded bg-[#202020] hover:bg-[#282828] text-xs text-gray-200 border border-[#333333] cursor-pointer"
+          >
+            <Folder className="w-3.5 h-3.5 text-[#009456]" /> Library ({recordings.length})
+          </button>
         </div>
 
         <div className="absolute left-1/2 -translate-x-1/2 flex items-center gap-2 z-20">
@@ -1132,12 +1365,7 @@ export default function App() {
             {checkingUpdate ? "Checking..." : "Update"}
           </button>
 
-          <button
-            onClick={() => setDrawerOpen(!drawerOpen)}
-            className="flex items-center gap-2 px-3 py-1.5 rounded bg-[#202020] hover:bg-[#282828] text-xs text-gray-200 border border-[#333333] cursor-pointer"
-          >
-            <Folder className="w-3.5 h-3.5 text-[#009456]" /> Library ({recordings.length})
-          </button>
+
         </div>
       </header>
 
@@ -1606,15 +1834,28 @@ export default function App() {
       {/* Footer Controls */}
       <footer className="px-6 py-3 bg-[#181818] border-t border-[#282828] z-30">
         {primaryMode === "capture" ? (
-          /* Perfectly Centered Capture Controls */
-          <div className="relative flex items-center justify-between w-full">
-            <button
-              onClick={() => setSettingsOpen(true)}
-              className="p-2 rounded bg-[#222222] hover:bg-[#2c2c2c] text-gray-300 hover:text-white border border-[#333333] cursor-pointer"
-              title="Lab & Camera Settings"
-            >
-              <Settings className="w-4 h-4 text-[#009456]" />
-            </button>
+          /* Perfectly Centered Capture Controls with Naming & Quick Tags */
+          <div className="relative flex items-center justify-between w-full gap-3">
+            <div className="flex items-center gap-2 z-10">
+              <button
+                onClick={() => setSettingsOpen(true)}
+                className="p-2 rounded bg-[#222222] hover:bg-[#2c2c2c] text-gray-300 hover:text-white border border-[#333333] cursor-pointer"
+                title="Lab & Camera Settings"
+              >
+                <Settings className="w-4 h-4 text-[#009456]" />
+              </button>
+              <div className="flex items-center gap-1.5 bg-[#202020] px-2.5 py-1.5 rounded border border-[#333333]">
+                <span className="text-[10px] font-bold uppercase text-gray-400">Title:</span>
+                <input
+                  type="text"
+                  value={namingPrefix}
+                  onChange={(e) => setNamingPrefix(e.target.value)}
+                  disabled={isRecording}
+                  placeholder="Patient_Trial"
+                  className="bg-transparent text-xs text-white focus:outline-none w-36"
+                />
+              </div>
+            </div>
 
             <div className="absolute left-1/2 -translate-x-1/2">
               <button
@@ -1628,16 +1869,125 @@ export default function App() {
               </button>
             </div>
 
-            <div className="w-10" />
+            <div className="flex items-center gap-1 z-10">
+              {["Barefoot", "Shod", "Orthotic", "Posterior", "Side"].map((tag) => (
+                <button
+                  key={tag}
+                  type="button"
+                  disabled={isRecording}
+                  onClick={() =>
+                    setNamingPrefix((prev) => {
+                      const clean = prev.trim().replace(/_+$/, "");
+                      return clean ? `${clean}_${tag}` : tag;
+                    })
+                  }
+                  className="px-2 py-1 rounded bg-[#202020] hover:bg-[#2c2c2c] text-[10px] text-gray-300 hover:text-white border border-[#333333] cursor-pointer disabled:opacity-40"
+                  title={`Append _${tag} to recording title`}
+                >
+                  +{tag}
+                </button>
+              ))}
+            </div>
           </div>
         ) : (
           /* Analysis Control Layout */
           <div className="flex flex-col gap-2.5">
+            {trimModeOpen && activeClipA && (
+              <div className="flex items-center justify-between bg-[#1e1e1e] px-3 py-1.5 rounded border border-amber-500/40 text-xs">
+                <div className="flex items-center gap-2">
+                  <span className="flex items-center gap-1.5 font-bold text-amber-400 uppercase tracking-wider text-[10px]">
+                    <Scissors className="w-3.5 h-3.5" /> Trim Clip
+                  </span>
+                  <span className="text-gray-500">|</span>
+                  <button
+                    type="button"
+                    onClick={() => setTrimIn(currentTime)}
+                    disabled={isTrimming}
+                    className="px-2.5 py-1 rounded bg-[#282828] hover:bg-[#333333] text-gray-200 border border-[#3a3a3a] cursor-pointer disabled:opacity-40"
+                    title="Set trim start to current scrubber position"
+                  >
+                    Set Start ({(trimIn ?? 0).toFixed(1)}s)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTrimOut(currentTime)}
+                    disabled={isTrimming}
+                    className="px-2.5 py-1 rounded bg-[#282828] hover:bg-[#333333] text-gray-200 border border-[#3a3a3a] cursor-pointer disabled:opacity-40"
+                    title="Set trim end to current scrubber position"
+                  >
+                    Set End ({(trimOut ?? duration).toFixed(1)}s)
+                  </button>
+                  <span className="text-[11px] font-mono text-gray-400 ml-1">
+                    Length:{" "}
+                    <strong className="text-white">
+                      {Math.max(0, (trimOut ?? duration) - (trimIn ?? 0)).toFixed(1)}s
+                    </strong>
+                  </span>
+                  <span className="text-[10px] text-gray-500 ml-2">
+                    <span className="text-amber-400 font-semibold">Amber</span> = Kept • <span className="text-gray-400">Dark</span> = Cut
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleSaveTrim}
+                    disabled={isTrimming}
+                    className="flex items-center gap-1.5 px-3 py-1 rounded bg-amber-500 hover:bg-amber-600 text-black font-bold text-xs cursor-pointer disabled:opacity-50"
+                  >
+                    <Scissors className="w-3.5 h-3.5" />
+                    {isTrimming ? `Saving ${trimProgress}%...` : "Save Trim"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTrimIn(null);
+                      setTrimOut(null);
+                      setTrimModeOpen(false);
+                    }}
+                    disabled={isTrimming}
+                    className="px-2 py-1 rounded text-gray-400 hover:text-white hover:bg-[#2a2a2a] cursor-pointer disabled:opacity-40"
+                    title="Close trim bar"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
             {/* Timeline Scrubber */}
             <div className="relative flex items-center gap-4 w-full">
               <span className="text-xs font-mono text-gray-400 w-14">{currentTime.toFixed(2)}s</span>
               
               <div className="relative flex-1 flex items-center h-7">
+                {trimModeOpen && duration > 0 && (() => {
+                  const startPct = Math.max(0, Math.min(100, ((trimIn ?? 0) / duration) * 100));
+                  const endPct = Math.max(startPct, Math.min(100, ((trimOut ?? duration) / duration) * 100));
+                  return (
+                    <div className="absolute inset-x-0 bottom-0 h-3.5 rounded bg-[#181818] border border-[#333333] pointer-events-none z-10 overflow-hidden">
+                      {/* Cut section (before Start) */}
+                      <div
+                        className="absolute inset-y-0 left-0 bg-black/75"
+                        style={{ width: `${startPct}%` }}
+                      />
+                      {/* Kept clip section (between Start and End) */}
+                      <div
+                        className="absolute inset-y-0 bg-amber-400/25 border-y-2 border-amber-400"
+                        style={{
+                          left: `${startPct}%`,
+                          width: `${Math.max(0.5, endPct - startPct)}%`,
+                        }}
+                      >
+                        <div className="absolute inset-y-0 left-0 w-1.5 bg-amber-400" />
+                        <div className="absolute inset-y-0 right-0 w-1.5 bg-amber-400" />
+                      </div>
+                      {/* Cut section (after End) */}
+                      <div
+                        className="absolute inset-y-0 right-0 bg-black/75"
+                        style={{ left: `${endPct}%` }}
+                      />
+                    </div>
+                  );
+                })()}
                 {activeGaitResult && duration > 0 && (
                   <div className="absolute inset-x-0 top-0 h-3 pointer-events-none z-20">
                     {activeGaitResult.events.map((ev) => {
@@ -1679,7 +2029,9 @@ export default function App() {
                   step={0.001}
                   value={currentTime}
                   onChange={(e) => handleScrubberChange(parseFloat(e.target.value))}
-                  className="w-full accent-[#009456] h-1.5 bg-[#252525] rounded cursor-pointer z-10 mt-2"
+                  className={`w-full h-1.5 rounded cursor-pointer z-20 mt-2 ${
+                    trimModeOpen ? "accent-white bg-transparent" : "accent-[#009456] bg-[#252525]"
+                  }`}
                 />
               </div>
               {selectedGaitEventId && (
@@ -1836,6 +2188,21 @@ export default function App() {
                 </button>
 
                 <button
+                  type="button"
+                  onClick={() => setTrimModeOpen((prev) => !prev)}
+                  disabled={!activeClipA}
+                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-semibold border transition cursor-pointer disabled:opacity-40 ${
+                    trimModeOpen
+                      ? "bg-amber-500/20 text-amber-300 border-amber-500/60"
+                      : "bg-[#252525] text-gray-300 border-gray-700 hover:bg-[#303030]"
+                  }`}
+                  title="Trim clip start and end points to fit under 22 MB"
+                >
+                  <Scissors className="w-3.5 h-3.5 text-amber-400" />
+                  {isTrimming ? `Trimming ${trimProgress}%` : "Trim"}
+                </button>
+
+                <button
                   onClick={handleRunGaitDetection}
                   disabled={!activeClipA}
                   className={`flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-semibold border transition cursor-pointer ${
@@ -1894,6 +2261,15 @@ export default function App() {
                     <span className="text-[10px] font-mono text-[#009456] w-8">
                       {syncOffset > 0 ? `+${syncOffset.toFixed(2)}` : syncOffset.toFixed(2)}
                     </span>
+                    <button
+                      type="button"
+                      onClick={handleAutoSyncIC}
+                      disabled={isAnalysingGait || !activeClipA || !activeClipB}
+                      className="ml-1 px-2 py-0.5 rounded bg-[#009456]/20 hover:bg-[#009456]/35 text-[10px] font-bold text-[#00E676] border border-[#009456]/60 cursor-pointer disabled:opacity-40"
+                      title="Auto-sync Left & Right clips to the first same-foot Initial Contact"
+                    >
+                      {isAnalysingGait ? `${gaitProgress}%` : "Snap IC"}
+                    </button>
                   </div>
                 )}
               </div>
