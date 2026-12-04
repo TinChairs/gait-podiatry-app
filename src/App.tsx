@@ -28,8 +28,16 @@ import {
   Camera as SnapshotIcon,
   Download,
   ExternalLink,
-  Grid
+  Grid,
+  Activity
 } from "lucide-react";
+import {
+  analyseGaitVideo,
+  computeLocalMetrics,
+  getViewAtTime,
+  type GaitAnalysisResult,
+  type GaitEventType,
+} from "./gaitDetector";
 
 type PrimaryMode = "capture" | "analysis";
 type Tool = "angle" | "line" | "arrow" | "freehand" | "text";
@@ -167,6 +175,11 @@ export default function App() {
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [syncOffset, setSyncOffset] = useState(0);
+  const [gaitResultsByUrl, setGaitResultsByUrl] = useState<Record<string, GaitAnalysisResult>>({});
+  const [isAnalysingGait, setIsAnalysingGait] = useState(false);
+  const [gaitProgress, setGaitProgress] = useState(0);
+  const [selectedGaitEventId, setSelectedGaitEventId] = useState<string | null>(null);
+  const gaitAbortRef = useRef<AbortController | null>(null);
 
   // Background Auto-Update on Application Startup
   useEffect(() => {
@@ -354,6 +367,10 @@ export default function App() {
       } else if (e.code === "ArrowRight") {
         e.preventDefault();
         stepFrames(e.shiftKey ? 10 : 1);
+      } else if (primaryMode === "analysis" && activeClipA && (e.key.toLowerCase() === "i" || e.key.toLowerCase() === "m" || e.key.toLowerCase() === "t")) {
+        e.preventDefault();
+        const map: Record<string, GaitEventType> = { i: "IC", m: "MS", t: "TO" };
+        addManualGaitMarker(map[e.key.toLowerCase()]);
       }
     };
     window.addEventListener("keydown", handleKeyDown);
@@ -918,6 +935,100 @@ export default function App() {
     }
   };
 
+  const activeGaitResult = activeClipA ? gaitResultsByUrl[activeClipA] : undefined;
+  const activeViewLabel = activeGaitResult ? getViewAtTime(activeGaitResult.segments, currentTime) : null;
+  const activeGaitMetrics = activeGaitResult ? computeLocalMetrics(activeGaitResult.events, currentTime) : null;
+
+  const handleRunGaitDetection = async () => {
+    if (!activeClipA) return;
+    if (isAnalysingGait) {
+      gaitAbortRef.current?.abort();
+      setIsAnalysingGait(false);
+      setGaitProgress(0);
+      showToast("Gait detection cancelled.");
+      return;
+    }
+
+    const controller = new AbortController();
+    gaitAbortRef.current = controller;
+    setIsAnalysingGait(true);
+    setGaitProgress(0);
+    setSelectedGaitEventId(null);
+
+    try {
+      const result = await analyseGaitVideo(
+        activeClipA,
+        (pct) => setGaitProgress(pct),
+        controller.signal,
+        currentTime
+      );
+      setGaitResultsByUrl((prev) => ({ ...prev, [activeClipA]: result }));
+      const icCount = result.events.filter((e) => e.type === "IC").length;
+      showToast(`Detected ${icCount} Initial Contact events across ${result.segments.length} view segment(s).`);
+    } catch (err: any) {
+      if (err?.name !== "AbortError") {
+        console.error("Gait analysis error:", err);
+        showToast("Gait detection could not complete on this clip.");
+      }
+    } finally {
+      setIsAnalysingGait(false);
+      setGaitProgress(0);
+      gaitAbortRef.current = null;
+    }
+  };
+
+  const addManualGaitMarker = (type: GaitEventType) => {
+    if (!activeClipA) return;
+    const t = videoARef.current?.currentTime ?? currentTime;
+    const newId = `manual_${type}_${Date.now()}`;
+    setGaitResultsByUrl((prev) => {
+      const existing = prev[activeClipA] ?? { events: [], segments: [] };
+      const sameType = existing.events.filter((e) => e.type === type);
+      const nextSide = sameType.length % 2 === 0 ? "L" : "R";
+      const updated = [
+        ...existing.events,
+        { id: newId, time: t, type, side: nextSide as "L" | "R", manual: true },
+      ].sort((a, b) => a.time - b.time);
+      return { ...prev, [activeClipA]: { ...existing, events: updated } };
+    });
+    setSelectedGaitEventId(newId);
+    showToast(`Added ${type} marker at ${t.toFixed(2)}s`);
+  };
+
+  const nudgeSelectedGaitEvent = (frames: number) => {
+    if (!activeClipA || !selectedGaitEventId) return;
+    const delta = frames * (1 / 60);
+    setGaitResultsByUrl((prev) => {
+      const existing = prev[activeClipA];
+      if (!existing) return prev;
+      const updated = existing.events
+        .map((ev) => {
+          if (ev.id !== selectedGaitEventId) return ev;
+          const nextTime = Math.max(0, Math.min(duration || 1, ev.time + delta));
+          handleScrubberChange(nextTime);
+          return { ...ev, time: nextTime };
+        })
+        .sort((a, b) => a.time - b.time);
+      return { ...prev, [activeClipA]: { ...existing, events: updated } };
+    });
+  };
+
+  const deleteSelectedGaitEvent = () => {
+    if (!activeClipA || !selectedGaitEventId) return;
+    setGaitResultsByUrl((prev) => {
+      const existing = prev[activeClipA];
+      if (!existing) return prev;
+      return {
+        ...prev,
+        [activeClipA]: {
+          ...existing,
+          events: existing.events.filter((ev) => ev.id !== selectedGaitEventId),
+        },
+      };
+    });
+    setSelectedGaitEventId(null);
+  };
+
   const applyDatePreset = (daysBack: number) => {
     const end = new Date();
     const start = new Date();
@@ -1289,6 +1400,51 @@ export default function App() {
                 <div className="absolute top-3 left-3 bg-black/60 px-2 py-0.5 rounded text-[10px] text-gray-400 border border-gray-800">
                   LEFT (PRIMARY)
                 </div>
+                {activeViewLabel && (
+                  <div className="absolute top-3 right-3 flex flex-col items-end gap-1 z-30 pointer-events-auto">
+                    <div className="flex items-center gap-2 bg-black/75 px-2.5 py-1 rounded border border-[#009456]/60 text-[10px] font-mono text-gray-100">
+                      <span className="text-[#009456] font-bold">VIEW:</span>
+                      <span>{activeViewLabel}</span>
+                      {activeGaitMetrics && (
+                        <span className="px-1.5 py-0.2 rounded bg-[#009456]/25 text-[#00E676] font-bold">
+                          {activeGaitMetrics.gaitType}
+                        </span>
+                      )}
+                      <button
+                        onClick={() => {
+                          if (!activeClipA) return;
+                          setGaitResultsByUrl((prev) => {
+                            const copy = { ...prev };
+                            delete copy[activeClipA];
+                            return copy;
+                          });
+                          setSelectedGaitEventId(null);
+                        }}
+                        className="ml-1 text-gray-400 hover:text-white cursor-pointer"
+                        title="Clear gait detection overlay for this clip"
+                      >
+                        ✕
+                      </button>
+                    </div>
+                    {activeGaitMetrics && (
+                      <div className="flex items-center gap-3 bg-black/75 px-2.5 py-1 rounded border border-gray-800 text-[10px] font-mono text-gray-300">
+                        <span>CAD: <strong className="text-white">{activeGaitMetrics.cadenceSpm}</strong> spm</span>
+                        {activeGaitMetrics.contactTimeMs !== null && (
+                          <span>GCT: <strong className="text-[#00E676]">{activeGaitMetrics.contactTimeMs}</strong> ms</span>
+                        )}
+                        {activeGaitMetrics.flightOrDoubleSupportMs !== null && (
+                          <span>
+                            {activeGaitMetrics.gaitType === "RUN" ? "FLT" : "DS"}:{" "}
+                            <strong className="text-white">{activeGaitMetrics.flightOrDoubleSupportMs}</strong> ms
+                          </span>
+                        )}
+                        {activeGaitMetrics.dutyFactorPct !== null && (
+                          <span>DF: <strong className="text-white">{activeGaitMetrics.dutyFactorPct}%</strong></span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
 
               {/* Screen B */}
@@ -1481,7 +1637,41 @@ export default function App() {
             <div className="relative flex items-center gap-4 w-full">
               <span className="text-xs font-mono text-gray-400 w-14">{currentTime.toFixed(2)}s</span>
               
-              <div className="relative flex-1 flex items-center h-6">
+              <div className="relative flex-1 flex items-center h-7">
+                {activeGaitResult && duration > 0 && (
+                  <div className="absolute inset-x-0 top-0 h-3 pointer-events-none z-20">
+                    {activeGaitResult.events.map((ev) => {
+                      const pct = Math.max(0, Math.min(100, (ev.time / duration) * 100));
+                      const isSel = ev.id === selectedGaitEventId;
+                      const colour =
+                        ev.type === "IC"
+                          ? "bg-[#00E676]"
+                          : ev.type === "MS"
+                          ? "bg-amber-400"
+                          : "bg-sky-400";
+                      return (
+                        <button
+                          key={ev.id}
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSelectedGaitEventId(ev.id);
+                            if (videoARef.current) {
+                              videoARef.current.pause();
+                              setIsPlaying(false);
+                            }
+                            handleScrubberChange(ev.time);
+                          }}
+                          style={{ left: `${pct}%` }}
+                          title={`${ev.type} (${ev.side}) @ ${ev.time.toFixed(2)}s — click to jump`}
+                          className={`pointer-events-auto absolute -translate-x-1/2 top-0 w-2 h-3 rounded-sm cursor-pointer transition ${colour} ${
+                            isSel ? "ring-2 ring-white scale-125 z-30" : "opacity-80 hover:opacity-100"
+                          }`}
+                        />
+                      );
+                    })}
+                  </div>
+                )}
                 <input
                   type="range"
                   min={0}
@@ -1489,9 +1679,16 @@ export default function App() {
                   step={0.001}
                   value={currentTime}
                   onChange={(e) => handleScrubberChange(parseFloat(e.target.value))}
-                  className="w-full accent-[#009456] h-1.5 bg-[#252525] rounded cursor-pointer z-10"
+                  className="w-full accent-[#009456] h-1.5 bg-[#252525] rounded cursor-pointer z-10 mt-2"
                 />
               </div>
+              {selectedGaitEventId && (
+                <div className="flex items-center gap-1 bg-[#202020] px-2 py-0.5 rounded border border-[#333333] text-[10px]">
+                  <button onClick={() => nudgeSelectedGaitEvent(-1)} className="px-1.5 py-0.5 hover:bg-[#333333] rounded text-gray-200 cursor-pointer" title="Nudge marker -1 frame">-1f</button>
+                  <button onClick={() => nudgeSelectedGaitEvent(1)} className="px-1.5 py-0.5 hover:bg-[#333333] rounded text-gray-200 cursor-pointer" title="Nudge marker +1 frame">+1f</button>
+                  <button onClick={deleteSelectedGaitEvent} className="px-1.5 py-0.5 hover:text-red-400 rounded text-gray-400 cursor-pointer" title="Delete selected marker">✕</button>
+                </div>
+              )}
 
               <span className="text-xs font-mono text-gray-400 w-14 text-right">{duration.toFixed(2)}s</span>
             </div>
@@ -1636,6 +1833,22 @@ export default function App() {
                   title="Copy Report to Clipboard, Save Still, and Open Stills Folder"
                 >
                   <Mail className="w-3.5 h-3.5 text-[#009456]" /> Report
+                </button>
+
+                <button
+                  onClick={handleRunGaitDetection}
+                  disabled={!activeClipA}
+                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-semibold border transition cursor-pointer ${
+                    isAnalysingGait
+                      ? "bg-amber-600/90 text-white border-amber-500"
+                      : activeGaitResult
+                      ? "bg-[#009456]/25 text-[#00E676] border-[#009456]"
+                      : "bg-[#252525] text-gray-300 border-gray-700 hover:bg-[#303030]"
+                  }`}
+                  title="Opt-in: Auto-detect camera view, IC/MS/TO gait events, cadence & contact time (Keys: I, M, T to add manually)"
+                >
+                  <Activity className={`w-3.5 h-3.5 ${isAnalysingGait ? "animate-pulse" : "text-[#009456]"}`} />
+                  {isAnalysingGait ? `Scanning ${gaitProgress}% (Cancel)` : "Detect Gait"}
                 </button>
 
                 <button
