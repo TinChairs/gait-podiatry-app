@@ -45,6 +45,29 @@ fn open_in_explorer(folder_path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn rename_file_on_disk(old_path: String, new_base_name: String) -> Result<String, String> {
+    let old_p = std::path::Path::new(&old_path);
+    if !old_p.exists() {
+        return Err(format!("Original file not found: {}", old_path));
+    }
+    let parent = old_p.parent().ok_or("Invalid file path")?;
+    let ext = old_p.extension().and_then(|e| e.to_str()).unwrap_or("mp4");
+    let sanitized: String = new_base_name
+        .trim()
+        .chars()
+        .map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c })
+        .collect();
+    if sanitized.is_empty() {
+        return Err("New filename cannot be empty".into());
+    }
+    let new_p = parent.join(format!("{}.{}", sanitized, ext));
+    if new_p != old_p {
+        std::fs::rename(old_p, &new_p).map_err(|e| format!("Failed to rename file: {}", e))?;
+    }
+    Ok(new_p.to_string_lossy().to_string())
+}
+
+#[tauri::command]
 fn draft_outlook_email(subject: String, body: String, attachment_paths: Vec<String>) -> Result<Vec<String>, String> {
     #[cfg(target_os = "windows")]
     {
@@ -101,7 +124,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
-        .invoke_handler(tauri::generate_handler![save_file_to_disk, open_in_explorer, draft_outlook_email])
+        .invoke_handler(tauri::generate_handler![save_file_to_disk, open_in_explorer, draft_outlook_email, rename_file_on_disk])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

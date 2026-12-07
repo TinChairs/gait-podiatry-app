@@ -144,7 +144,11 @@ export default function App() {
   const [showPlumbGrid, setShowPlumbGrid] = useState(false);
   
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [namingPrefix, setNamingPrefix] = useState("Patient_Trial");
+  const [namingPrefix, setNamingPrefix] = useState("Gait");
+  const namingPrefixRef = useRef("Gait");
+  useEffect(() => {
+    namingPrefixRef.current = namingPrefix;
+  }, [namingPrefix]);
   const [preferredFrameRate, setPreferredFrameRate] = useState("60");
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   
@@ -411,7 +415,8 @@ export default function App() {
         const now = new Date();
         const dateStr = now.toISOString().split("T")[0];
         const timeStr = now.toTimeString().split(" ")[0].replace(/:/g, "-");
-        const filename = `${namingPrefix}_${dateStr}_${timeStr}.${ext}`;
+        const safePrefix = (namingPrefixRef.current.trim() || "Gait").replace(/[\\/:*?"<>|]/g, "_");
+        const filename = `${safePrefix}_${dateStr}_${timeStr}.${ext}`;
         const newId = Date.now().toString();
 
         let diskSaved = false;
@@ -1256,6 +1261,40 @@ export default function App() {
     }
   };
 
+  const commitActiveRename = async () => {
+    setIsRenamingActive(false);
+    const cleaned = activeClipName.trim().replace(/[\\/:*?"<>|]/g, "_");
+    if (!cleaned || !activeClipA) return;
+    setActiveClipName(cleaned);
+
+    const target = recordings.find((r) => r.url === activeClipA);
+    if (!target || target.name === cleaned) return;
+
+    let updatedDiskPath = target.diskPath;
+    if (target.diskPath && target.diskPath !== "Imported") {
+      try {
+        updatedDiskPath = await invoke<string>("rename_file_on_disk", {
+          oldPath: target.diskPath,
+          newBaseName: cleaned,
+        });
+      } catch (err) {
+        console.error("Disk rename failed:", err);
+      }
+    }
+
+    setRecordings((prev) =>
+      prev.map((r) =>
+        r.id === target.id ? { ...r, name: cleaned, diskPath: updatedDiskPath } : r
+      )
+    );
+    try {
+      if (target.blob) await persistRecording(target.id, cleaned, target.blob, updatedDiskPath || "", target.timestamp);
+    } catch (err) {
+      console.error("Persist rename failed:", err);
+    }
+    showToast(`Renamed to "${cleaned}"`);
+  };
+
   const applyDatePreset = (daysBack: number) => {
     const end = new Date();
     const start = new Date();
@@ -1811,7 +1850,7 @@ export default function App() {
                   value={namingPrefix}
                   onChange={(e) => setNamingPrefix(e.target.value)}
                   className="w-full bg-[#121212] border border-[#333333] rounded px-3 py-1.5 text-xs text-white outline-none"
-                  placeholder="Patient_Trial"
+                  placeholder="Gait"
                 />
               </div>
             </div>
@@ -1851,7 +1890,7 @@ export default function App() {
                   value={namingPrefix}
                   onChange={(e) => setNamingPrefix(e.target.value)}
                   disabled={isRecording}
-                  placeholder="Patient_Trial"
+                  placeholder="Gait"
                   className="bg-transparent text-xs text-white focus:outline-none w-36"
                 />
               </div>
@@ -2126,11 +2165,18 @@ export default function App() {
                     <div className="flex items-center gap-1">
                       <input
                         type="text"
+                        autoFocus
                         value={activeClipName}
                         onChange={(e) => setActiveClipName(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            commitActiveRename();
+                          }
+                        }}
                         className="bg-[#121212] text-xs px-2 py-0.5 rounded border border-[#009456] text-white outline-none"
                       />
-                      <button onClick={() => setIsRenamingActive(false)} className="text-[#009456] cursor-pointer">
+                      <button onClick={commitActiveRename} className="text-[#009456] cursor-pointer" title="Save title & rename file">
                         <Check className="w-3.5 h-3.5" />
                       </button>
                     </div>
